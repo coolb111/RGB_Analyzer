@@ -1,0 +1,10 @@
+artifacts/
+__pycache__/
+.venv/
+.pytest_cache/
+*.py[cod]
+.idea/
+.coverage
+htmlcov/
+*.tmp
+*.log
