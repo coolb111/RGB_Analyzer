@@ -1,5 +1,4 @@
 """FastAPI entry point for the RGB Analyzer frontend and current API."""
-import sys
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -7,16 +6,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = BASE_DIR.parent
-FRONTEND_DIR = PROJECT_DIR / 'frontend'
+from .service import router
 
-# Also support starting uvicorn from inside the backend directory.
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
-from backend.service import router as automatic_router
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = PROJECT_DIR / 'frontend' / 'dist'
 
-app = FastAPI(title='RGB Personality Analyzer')
+app = FastAPI(title='RGB Avatar Analyzer')
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['*'],
@@ -24,18 +19,15 @@ app.add_middleware(
     allow_methods=['*'],
     allow_headers=['*'],
 )
-if FRONTEND_DIR.exists():
-    app.mount('/static', StaticFiles(directory=str(FRONTEND_DIR)), name='static')
+if (FRONTEND_DIR / 'assets').is_dir():
+    app.mount('/assets', StaticFiles(directory=FRONTEND_DIR / 'assets'), name='assets')
 
 
 @app.middleware('http')
 async def disable_cache(request, call_next):
     response = await call_next(request)
-    path = request.url.path
-    if path == '/' or path.startswith('/static/') or path.endswith(('.html', '.css', '.js')):
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-        response.headers['Pragma'] = 'no-cache'
-        response.headers['Expires'] = '0'
+    if request.url.path == '/':
+        response.headers['Cache-Control'] = 'no-cache'
     return response
 
 
@@ -43,17 +35,8 @@ async def disable_cache(request, call_next):
 def root():
     index_path = FRONTEND_DIR / 'index.html'
     if index_path.exists():
-        return FileResponse(
-            index_path,
-            media_type='text/html',
-            headers={
-                'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-                'Pragma': 'no-cache',
-                'Expires': '0',
-            },
-        )
-    return {'message': 'RGB Personality Analyzer API is running', 'health': '/api/health',
-            'frontend_dir': str(FRONTEND_DIR)}
+        return FileResponse(index_path, media_type='text/html')
+    return {'message': 'Соберите интерфейс командой npm run build в frontend.', 'health': '/api/health'}
 
 
 @app.get('/favicon.ico', include_in_schema=False)
@@ -66,4 +49,4 @@ def health_check():
     return {'status': 'ok'}
 
 
-app.include_router(automatic_router)
+app.include_router(router)

@@ -1,43 +1,90 @@
 """Extract RGB statistics from a Pillow image."""
 
+
+from hashlib import sha256
+
 import numpy as np
 from PIL import Image, ImageOps
+
+
+RGB_FEATURE_COLUMNS = [
+    'mean_r', 'mean_g', 'mean_b', 'std_r', 'std_g', 'std_b', 'brightness',
+    'contrast', 'saturation', 'bright_pixel_ratio', 'dark_pixel_ratio',
+    'mid_pixel_ratio', 'warm_ratio', 'cool_ratio', 'green_ratio', 'vivid_ratio',
+    'muted_ratio', 'color_balance', 'colorfulness', 'palette_entropy',
+    'dominant_color_share', 'coarse_unique_ratio', 'dynamic_range',
+    'extreme_range', 'edge_density', 'q05_brightness', 'q10_brightness',
+    'q25_brightness', 'q50_brightness', 'q75_brightness', 'q90_brightness',
+    'q95_brightness', 'shadow_pressure', 'highlight_pressure', 'dominant_channel',
+]
+
+RGB_PARAMETERS = {
+    'dark_threshold': 70.0, 'bright_threshold': 185.0,
+    'vivid_threshold': 78.0, 'muted_threshold': 26.0,
+    'entropy_bins': 16, 'color_quantization_bins': 8, 'max_image_side': 700,
+}
 
 
 def _entropy(values: np.ndarray, bins: int = 16) -> float:
     hist, _ = np.histogram(values, bins=bins, range=(0, 255))
     hist = hist.astype(np.float64)
-    total = hist.sum()
-
-    if total <= 0:
-        return 0.0
-
-    p = hist / total
+    p = hist / hist.sum()
     p = p[p > 0]
-    entropy = -np.sum(p * np.log2(p))
-    max_entropy = np.log2(bins)
-
-    if max_entropy <= 0:
-        return 0.0
-
-    return float(entropy / max_entropy)
+    return float(-np.sum(p * np.log2(p)) / np.log2(bins))
 
 
-def _safe_resize(image: Image.Image) -> Image.Image:
-    image = ImageOps.exif_transpose(image).convert("RGB")
+def pixel_digest(image):
+    """Hash the prepared size and RGB pixels without including file metadata."""
+    digest = sha256(str(image.size).encode())
+    digest.update(image.tobytes())
+    return digest
+
+
+def prepare_rgb(image: Image.Image) -> Image.Image:
+    """Read-only RGB preparation; reuse pixels already oriented and converted."""
+    image.load()
+    if image.getexif().get(274) in (2, 3, 4, 5, 6, 7, 8):
+        image = ImageOps.exif_transpose(image)
+    return image if image.mode == "RGB" else image.convert("RGB")
+
+
+def letterbox_geometry(source, target):
+    """Return the source dimensions and centered content rectangle (x, y, w, h)."""
+    scale = min(t / s for s, t in zip(source, target, strict=True))
+    width, height = (max(1, round(length * scale)) for length in source)
+    return (*source, (target[0] - width) // 2, (target[1] - height) // 2, width, height)
+
+
+def letterbox_mask(geometry, target):
+    _, _, x, y, width, height = geometry
+    mask = np.zeros(target[::-1], dtype=bool)
+    mask[y:y+height, x:x+width] = True
+    return mask
+
+
+def letterbox(image, target, *, fill=0, geometry=None):
+    geometry = geometry or letterbox_geometry(image.size, target)
+    _, _, x, y, width, height = geometry
+    canvas = Image.new(image.mode, target, fill)
+    canvas.paste(image.resize((width, height), Image.Resampling.BILINEAR), (x, y))
+    return canvas, geometry, letterbox_mask(geometry, target)
+
+
+def _safe_resize(image: Image.Image, max_image_side: int = 700) -> Image.Image:
+    image = prepare_rgb(image)
     w, h = image.size
     max_side = max(w, h)
 
-    if max_side <= 700:
+    if max_side <= max_image_side:
         return image
 
-    scale = 700 / max_side
+    scale = max_image_side / max_side
     return image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
 
 
 def extract_rgb_features(image: Image.Image) -> dict:
-    image = _safe_resize(image)
-    arr = np.asarray(image).astype(np.float32)
+    image = _safe_resize(image, RGB_PARAMETERS['max_image_side'])
+    arr = np.asarray(image, dtype=np.float32)
     pixels = arr.reshape(-1, 3)
 
     r = pixels[:, 0]
@@ -61,24 +108,19 @@ def extract_rgb_features(image: Image.Image) -> dict:
     contrast = float(np.std(brightness_px))
     saturation = float(np.mean(chroma / np.maximum(max_rgb, 1.0)))
 
-    q05 = float(np.quantile(brightness_px, 0.05))
-    q10 = float(np.quantile(brightness_px, 0.10))
-    q25 = float(np.quantile(brightness_px, 0.25))
-    q50 = float(np.quantile(brightness_px, 0.50))
-    q75 = float(np.quantile(brightness_px, 0.75))
-    q90 = float(np.quantile(brightness_px, 0.90))
-    q95 = float(np.quantile(brightness_px, 0.95))
+    q05, q10, q25, q50, q75, q90, q95 = map(float, np.quantile(
+        brightness_px, [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]))
 
-    bright_pixel_ratio = float(np.mean(brightness_px > 185.0))
-    dark_pixel_ratio = float(np.mean(brightness_px < 70.0))
+    bright_pixel_ratio = float(np.mean(brightness_px > RGB_PARAMETERS['bright_threshold']))
+    dark_pixel_ratio = float(np.mean(brightness_px < RGB_PARAMETERS['dark_threshold']))
     mid_pixel_ratio = float(np.mean((brightness_px >= 85.0) & (brightness_px <= 175.0)))
 
     warm_ratio = float(np.mean((r > g + 8.0) & (r > b + 8.0)))
     cool_ratio = float(np.mean((b > r + 8.0) & (b > g + 8.0)))
     green_ratio = float(np.mean((g > r + 8.0) & (g > b + 8.0)))
 
-    vivid_ratio = float(np.mean(chroma > 78.0))
-    muted_ratio = float(np.mean(chroma < 26.0))
+    vivid_ratio = float(np.mean(chroma > RGB_PARAMETERS['vivid_threshold']))
+    muted_ratio = float(np.mean(chroma < RGB_PARAMETERS['muted_threshold']))
 
     color_balance = float(
         1.0 - (
@@ -99,22 +141,23 @@ def extract_rgb_features(image: Image.Image) -> dict:
         ) / 255.0
     )
 
-    entropy_r = _entropy(r)
-    entropy_g = _entropy(g)
-    entropy_b = _entropy(b)
+    entropy_r = _entropy(r, RGB_PARAMETERS['entropy_bins'])
+    entropy_g = _entropy(g, RGB_PARAMETERS['entropy_bins'])
+    entropy_b = _entropy(b, RGB_PARAMETERS['entropy_bins'])
     palette_entropy = float((entropy_r + entropy_g + entropy_b) / 3.0)
 
-    q = np.floor(pixels / 32.0).astype(np.int32)
-    packed = q[:, 0] * 64 + q[:, 1] * 8 + q[:, 2]
-    counts = np.bincount(packed, minlength=512).astype(np.float64)
+    bins = RGB_PARAMETERS['color_quantization_bins']
+    q = np.floor(pixels * (bins / 256.0)).astype(np.int32)
+    packed = q[:, 0] * bins * bins + q[:, 1] * bins + q[:, 2]
+    counts = np.bincount(packed, minlength=bins ** 3).astype(np.float64)
 
     dominant_color_share = float(counts.max() / max(1.0, counts.sum()))
-    coarse_unique_ratio = float(np.count_nonzero(counts) / 512.0)
+    coarse_unique_ratio = float(np.count_nonzero(counts) / float(bins ** 3))
 
     dynamic_range = float((q90 - q10) / 255.0)
     extreme_range = float((q95 - q05) / 255.0)
-    shadow_pressure = float((70.0 - min(q25, 70.0)) / 70.0)
-    highlight_pressure = float(max(q75 - 185.0, 0.0) / 70.0)
+    shadow_pressure = float((RGB_PARAMETERS['dark_threshold'] - min(q25, RGB_PARAMETERS['dark_threshold'])) / RGB_PARAMETERS['dark_threshold']) if RGB_PARAMETERS['dark_threshold'] else 0.0
+    highlight_pressure = float(max(q75 - RGB_PARAMETERS['bright_threshold'], 0.0) / (255.0 - RGB_PARAMETERS['bright_threshold'])) if RGB_PARAMETERS['bright_threshold'] < 255 else 0.0
 
     gray = arr.mean(axis=2)
     gx = np.abs(np.diff(gray, axis=1)).mean() if gray.shape[1] > 1 else 0.0
@@ -166,3 +209,34 @@ def extract_rgb_features(image: Image.Image) -> dict:
     }
 
 
+RGB_DELTA = 8.0
+
+
+def rgb_metadata():
+    return {'features': list(RGB_FEATURE_COLUMNS),
+            'rgb_feature_config': dict(RGB_PARAMETERS),
+            'mid_brightness': [85, 175], 'channel_margin': 8,
+            'pixel_preparation': 'EXIF -> RGB8 -> max side 700, Pillow resize'}
+
+
+def greater(values, threshold, delta):
+    if not np.isfinite(delta) or delta <= 0:
+        raise ValueError('Ширина мягкого порога должна быть положительной.')
+    return np.clip((values - threshold + delta) / (2 * delta), 0., 1.)
+
+
+def rgb_soft_overrides(rgb):
+    r, g, b = np.asarray(rgb, dtype=np.float32).reshape(-1, 3).T
+    intensity = (r + g + b) / 3.
+    chroma = np.maximum.reduce((r, g, b)) - np.minimum.reduce((r, g, b))
+    above = lambda x, t: greater(x, t, RGB_DELTA)
+    below = lambda x, t: 1 - above(x, t)
+    weights = {
+        'dark_pixel_ratio': below(intensity, 70), 'bright_pixel_ratio': above(intensity, 185),
+        'mid_pixel_ratio': np.minimum(above(intensity, 85), below(intensity, 175)),
+        'warm_ratio': np.minimum(above(r-g, 8), above(r-b, 8)),
+        'cool_ratio': np.minimum(above(b-r, 8), above(b-g, 8)),
+        'green_ratio': np.minimum(above(g-r, 8), above(g-b, 8)),
+        'vivid_ratio': above(chroma, 78), 'muted_ratio': below(chroma, 26),
+    }
+    return {name: round(float(value.mean()), 4) for name, value in weights.items()}
